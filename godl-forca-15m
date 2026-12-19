@@ -1,0 +1,209 @@
+//+------------------------------------------------------------------+
+//| forca_15_ouro.mq5 - v1.04 CORRIGIDA - Sem entrada no meio do candle|
+//| Gain 20 Stop 10 | Corpo 1.8 e 50% | Para no 1o Gain ou 2o Loss  |
+//+------------------------------------------------------------------+
+#property copyright "Manoel - Forca 15 Ouro"
+#property version   "1.04"
+#include <Trade\Trade.mqh>
+CTrade trade;
+
+input double Lote = 0.01;
+input double GainUSD = 20.0;
+input double StopUSD = 10.0;
+input double CorpoMinimoUSD = 1.8;
+input double PercentualCorpo = 50.0;
+input long Magic = 151515;
+input bool UsarFiltroTendencia = true;
+
+int TradesHoje = 0;
+int GanhosHoje = 0;
+int PerdasHoje = 0;
+int DiaAtual = -1;
+datetime ultimoCandle = 0;
+bool PrimeiroCandleIgnorado = false; // NOVO: ignora o primeiro candle depois de ligar
+int handleEMA200_M15 = INVALID_HANDLE;
+int handleEMA50_H1 = INVALID_HANDLE;
+
+int OnInit()
+{
+   trade.SetExpertMagicNumber(Magic);
+   MqlDateTime t; TimeToStruct(TimeCurrent(), t); DiaAtual = t.day_of_year;
+   handleEMA200_M15 = iMA(_Symbol, PERIOD_M15, 200, 0, MODE_EMA, PRICE_CLOSE);
+   handleEMA50_H1 = iMA(_Symbol, PERIOD_H1, 50, 0, MODE_EMA, PRICE_CLOSE);
+   Print("FORCA OURO v1.04 | Trava meio-candle ON | Corpo 1.8 e 50%");
+   return(INIT_SUCCEEDED);
+}
+
+bool TemPosicao()
+{
+   for(int i = 0; i < PositionsTotal(); i++)
+   {
+      ulong tk = PositionGetTicket(i);
+      if(PositionSelectByTicket(tk) && PositionGetInteger(POSITION_MAGIC) == Magic && PositionGetString(POSITION_SYMBOL) == _Symbol)
+         return(true);
+   }
+   return(false);
+}
+
+double DistanciaPreco(double usd)
+{
+   double valorPorDolar = Lote * 100.0;
+   if(valorPorDolar <= 0) valorPorDolar = 1.0;
+   return(usd / valorPorDolar);
+}
+
+bool PodeOperarHoje()
+{
+   MqlDateTime dt;
+   TimeToStruct(TimeCurrent(), dt);
+   if(dt.day_of_year != DiaAtual)
+   {
+      DiaAtual = dt.day_of_year;
+      TradesHoje = 0; GanhosHoje = 0; PerdasHoje = 0;
+   }
+   if(GanhosHoje >= 1) return false;
+   if(PerdasHoje >= 2) return false;
+   if(TradesHoje >= 2) return false;
+   return true;
+}
+
+void OnTick()
+{
+   if(!PodeOperarHoje()) return;
+   if(TemPosicao()) return;
+
+   // Pega candle fechado e candle atual
+   MqlRates rates[];
+   if(CopyRates(_Symbol, PERIOD_M15, 1, 2, rates) < 2) return;
+   datetime tempoCandle = rates[1].time;
+   if(tempoCandle == ultimoCandle) return;
+
+   MqlRates atual[];
+   if(CopyRates(_Symbol, PERIOD_M15, 0, 1, atual) < 1) return;
+   if(atual[0].time == tempoCandle) return;
+
+   // --- CORREÇÃO 1: IGNORA O PRIMEIRO CANDLE DEPOIS DE LIGAR ---
+   // Se acabou de ligar o robô, ignora o sinal do candle anterior, espera um candle novo fechar do zero
+   if(!PrimeiroCandleIgnorado)
+   {
+      PrimeiroCandleIgnorado = true;
+      ultimoCandle = tempoCandle;
+      Print("ROBO LIGADO NO MEIO DO CANDLE - Ignorando primeiro sinal, esperando proximo candle fechar do zero");
+      return;
+   }
+
+   // --- CORREÇÃO 2: SÓ ENTRA NOS PRIMEIROS 60 SEGUNDOS DO CANDLE NOVO ---
+   datetime agora = TimeCurrent();
+   long segundosPassados = (long)(agora - atual[0].time);
+   if(segundosPassados > 60)
+   {
+      Print("PULOU: Ja passou ", segundosPassados, " seg do fechamento, nao entra atrasado");
+      ultimoCandle = tempoCandle; // Marca como visto pra não ficar tentando de novo
+      return;
+   }
+
+   double abertura = rates[1].open;
+   double fechamento = rates[1].close;
+   double maxima = rates[1].high;
+   double minima = rates[1].low;
+   double corpo = MathAbs(fechamento - abertura);
+   double tamanhoTotal = maxima - minima;
+   if(tamanhoTotal <= 0)
+   {
+      ultimoCandle = tempoCandle;
+      return;
+   }
+   double percentual = (corpo / tamanhoTotal) * 100.0;
+
+   Print("CANDLE FECHOU | Corpo: ", DoubleToString(corpo, 2), " USD | ", DoubleToString(percentual, 1), "%");
+
+   if(corpo < CorpoMinimoUSD)
+   {
+      Print("-> PULOU: Corpo menor que ", CorpoMinimoUSD);
+      ultimoCandle = tempoCandle;
+      return;
+   }
+   if(percentual < PercentualCorpo)
+   {
+      Print("-> PULOU: Percentual menor que ", PercentualCorpo, "%");
+      ultimoCandle = tempoCandle;
+      return;
+   }
+
+   // --- CORREÇÃO 3: FILTRO NO FECHAMENTO, NÃO NO PREÇO AO VIVO ---
+   double ema200[1], ema50H1[1];
+   if(CopyBuffer(handleEMA200_M15, 0, 0, 1, ema200) <= 0) { ultimoCandle = tempoCandle; return; }
+   if(CopyBuffer(handleEMA50_H1, 0, 0, 1, ema50H1) <= 0) { ultimoCandle = tempoCandle; return; }
+
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double distGain = DistanciaPreco(GainUSD);
+   double distStop = DistanciaPreco(StopUSD);
+
+   // VERDE = BUY - só se FECHAMENTO acima das 2 médias
+   if(fechamento > abertura)
+   {
+      if(UsarFiltroTendencia && !(fechamento > ema200[0] && fechamento > ema50H1[0]))
+      {
+         Print("-> PULOU: Tendencia bloqueou compra no fechamento. Fecha ", fechamento, " EMA200 ", ema200[0]);
+         ultimoCandle = tempoCandle;
+         return;
+      }
+      double sl = ask - distStop;
+      double tp = ask + distGain;
+      Print("-> ENTROU BUY | Corpo: ", corpo, " | ", percentual, "%");
+      if(trade.Buy(Lote, _Symbol, ask, sl, tp, "forca verde buy"))
+      {
+         ultimoCandle = tempoCandle;
+         TradesHoje++;
+      }
+      else
+      {
+         ultimoCandle = tempoCandle; // Mesmo se falhar, não tenta de novo o mesmo candle
+      }
+      return;
+   }
+
+   // VERMELHO = SELL - só se FECHAMENTO abaixo das 2 médias
+   if(fechamento < abertura)
+   {
+      if(UsarFiltroTendencia && !(fechamento < ema200[0] && fechamento < ema50H1[0]))
+      {
+         Print("-> PULOU: Tendencia bloqueou venda no fechamento. Fecha ", fechamento, " EMA200 ", ema200[0]);
+         ultimoCandle = tempoCandle;
+         return;
+      }
+      double sl = bid + distStop;
+      double tp = bid - distGain;
+      Print("-> ENTROU SELL | Corpo: ", corpo, " | ", percentual, "%");
+      if(trade.Sell(Lote, _Symbol, bid, sl, tp, "forca vermelho sell"))
+      {
+         ultimoCandle = tempoCandle;
+         TradesHoje++;
+      }
+      else
+      {
+         ultimoCandle = tempoCandle;
+      }
+      return;
+   }
+}
+
+void OnTradeTransaction(const MqlTradeTransaction &trans,
+                        const MqlTradeRequest &request,
+                        const MqlTradeResult &result)
+{
+   if(trans.type == TRADE_TRANSACTION_DEAL_ADD)
+   {
+      if(HistoryDealSelect(trans.deal))
+      {
+         if(HistoryDealGetInteger(trans.deal, DEAL_MAGIC) != Magic) return;
+         if(HistoryDealGetInteger(trans.deal, DEAL_ENTRY) == DEAL_ENTRY_OUT)
+         {
+            double lucro = HistoryDealGetDouble(trans.deal, DEAL_PROFIT) + HistoryDealGetDouble(trans.deal, DEAL_SWAP) + HistoryDealGetDouble(trans.deal, DEAL_COMMISSION);
+            if(lucro > 0) GanhosHoje++;
+            else if(lucro < 0) PerdasHoje++;
+         }
+      }
+   }
+}
